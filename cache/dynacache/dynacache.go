@@ -128,6 +128,16 @@ func (c *Cache) DrainEvictedIdentitiesMatching(predicate func(KeyIdentity) bool)
 	return c.evictedIdentities.DrainMatching(predicate)
 }
 
+func (c *Cache) snapshotPartitions() map[string]PartitionManager {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	snap := make(map[string]PartitionManager, len(c.partitions))
+	for k, p := range c.partitions {
+		snap[k] = p
+	}
+	return snap
+}
+
 // ClearMatching clears all partition for which the predicate returns true.
 func (c *Cache) ClearMatching(predicatePartition func(k string, p PartitionManager) bool, predicateValue func(k, v any) bool) {
 	if predicatePartition == nil {
@@ -136,15 +146,16 @@ func (c *Cache) ClearMatching(predicatePartition func(k string, p PartitionManag
 	if predicateValue == nil {
 		panic("nil predicateValue")
 	}
+	partitions := c.snapshotPartitions()
 	g := rungroup.Run[PartitionManager](context.Background(), rungroup.Config[PartitionManager]{
-		NumWorkers: len(c.partitions),
+		NumWorkers: len(partitions),
 		Handle: func(ctx context.Context, partition PartitionManager) error {
 			partition.clearMatching(predicateValue)
 			return nil
 		},
 	})
 
-	for k, p := range c.partitions {
+	for k, p := range partitions {
 		if !predicatePartition(k, p) {
 			continue
 		}
@@ -157,15 +168,16 @@ func (c *Cache) ClearMatching(predicatePartition func(k string, p PartitionManag
 // ClearOnRebuild prepares the cache for a new rebuild taking the given changeset into account.
 // predicate is optional and will clear any entry for which it returns true.
 func (c *Cache) ClearOnRebuild(predicate func(k, v any) bool, changeset ...identity.Identity) {
+	partitions := c.snapshotPartitions()
 	g := rungroup.Run[PartitionManager](context.Background(), rungroup.Config[PartitionManager]{
-		NumWorkers: len(c.partitions),
+		NumWorkers: len(partitions),
 		Handle: func(ctx context.Context, partition PartitionManager) error {
 			partition.clearOnRebuild(predicate, changeset...)
 			return nil
 		},
 	})
 
-	for _, p := range c.partitions {
+	for _, p := range partitions {
 		g.Enqueue(p)
 	}
 
@@ -173,14 +185,14 @@ func (c *Cache) ClearOnRebuild(predicate func(k, v any) bool, changeset ...ident
 
 	// Clear any entries marked as stale above.
 	g = rungroup.Run[PartitionManager](context.Background(), rungroup.Config[PartitionManager]{
-		NumWorkers: len(c.partitions),
+		NumWorkers: len(partitions),
 		Handle: func(ctx context.Context, partition PartitionManager) error {
 			partition.clearStale()
 			return nil
 		},
 	})
 
-	for _, p := range c.partitions {
+	for _, p := range partitions {
 		g.Enqueue(p)
 	}
 
@@ -196,9 +208,14 @@ func (c *Cache) Keys(predicate func(s string) bool) []string {
 	if predicate == nil {
 		predicate = func(s string) bool { return true }
 	}
+	partitions := c.snapshotPartitions()
 	var keys []string
-	for pn, g := range c.partitions {
-		pkeys := g.(keysProvider).Keys()
+	for pn, g := range partitions {
+		kp, ok := g.(keysProvider)
+		if !ok {
+			continue
+		}
+		pkeys := kp.Keys()
 		for _, k := range pkeys {
 			p := path.Join(pn, k)
 			if predicate(p) {
